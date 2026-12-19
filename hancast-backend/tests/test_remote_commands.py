@@ -121,7 +121,7 @@ def test_start_cast接受title覆盖(handler, monkeypatch):
     class FakeSession:
         def __init__(self):
             self.cast_state = FakeState()
-        def play(self, uri, mime=""):
+        def play(self, uri, mime="", duration_hint=None, metadata=""):
             captured["played"] = True
     fake = FakeSession()
     monkeypatch.setattr(handler, "_get_or_create_session", lambda did: fake)

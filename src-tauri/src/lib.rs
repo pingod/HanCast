@@ -2,6 +2,7 @@ mod browser;
 #[cfg(target_os = "macos")]
 mod macos_notify;
 mod sidecar;
+mod update;
 
 use serde::{Deserialize, Serialize};
 use sidecar::SidecarManager;
@@ -33,10 +34,13 @@ struct WindowConfig {
 }
 
 impl Default for WindowConfig {
+    /// 无历史记录（配置文件缺失/损坏）时的哨兵值：宽高为 0。
+    /// 0 表示「从未记录过尺寸」，启动时回落到 tauri.conf 的逻辑默认尺寸；
+    /// 不能在这里写死像素值，因为不同的系统缩放档位下同一数值对应的实际大小不同。
     fn default() -> Self {
         Self {
-            width: 434.0,
-            height: 634.0,
+            width: 0.0,
+            height: 0.0,
         }
     }
 }
@@ -138,7 +142,28 @@ struct CastUrlState {
     url: Arc<Mutex<String>>,
 }
 
-/// 会话日志：每次启动写入新文件，同时输出到 stderr
+/// 应用数据目录 —— 与 Python 端 `utils/config.py`、`utils/logger.py` 使用同一处
+///
+/// Windows: %APPDATA%\HanCast
+/// macOS:   ~/Library/Application Support/HanCast
+/// Linux:   ~/.config/hancast
+///
+/// 日志、窗口尺寸等所有运行时数据都必须落在这里。
+/// 不要改用 Tauri 的 `app_data_dir()`：它会再拼一层 bundle identifier，
+/// 使同一个应用出现两套数据目录、两个 hancast.log。
+fn hancast_data_dir() -> PathBuf {
+    if cfg!(target_os = "windows") {
+        return PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("HanCast");
+    }
+
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    if cfg!(target_os = "macos") {
+        return home.join("Library").join("Application Support").join("HanCast");
+    }
+    home.join(".config").join("hancast")
+}
+
+/// 会话日志：写入与 sidecar 共用的 hancast.log，同时输出到 stderr
 struct SessionLogger {
     path: PathBuf,
 }
@@ -147,8 +172,8 @@ impl SessionLogger {
     fn new(log_dir: &std::path::Path) -> Self {
         fs::create_dir_all(log_dir).ok();
         let path = log_dir.join("hancast.log");
-        // 每次启动清空旧日志
-        fs::write(&path, "").ok();
+        // 追加写入：同一个 hancast.log 由 sidecar 的 RotatingFileHandler 一并维护，
+        // 启动时清空会抹掉 Python 侧已写入的历史日志。
         Self { path }
     }
 
@@ -829,8 +854,163 @@ async fn save_params(
 
 // ── Update Check ──
 
+/// 更新检查的诊断日志：同时进 hancast.log 与 stderr。
+fn log_update(app: &tauri::AppHandle, message: &str) {
+    eprintln!("[Update] {message}");
+    if let Some(logger) = app.try_state::<SessionLogger>() {
+        logger.log(message);
+    }
+}
+
+/// 按渠道分派更新检查。`manual` 区分手动（失败要给出路）与启动自动检查（失败静默）。
+async fn dispatch_update_check(
+    app: &tauri::AppHandle,
+    sidecar: &SidecarManager,
+    current_version: &str,
+    force: bool,
+    manual: bool,
+) -> serde_json::Value {
+    use update::{UpdateChannel, UpdateStateStore};
+
+    let empty = |channel: &str, error: Option<String>, hresult: Option<String>| {
+        serde_json::json!({
+            "channel": channel,
+            "has_update": false,
+            "current": current_version,
+            "latest": serde_json::Value::Null,
+            "url": "",
+            "body": "",
+            "mandatory": false,
+            "is_fallback": false,
+            "error": error,
+            "hresult": hresult,
+        })
+    };
+
+    match update::channel() {
+        // 仅调试环境变量会走到这里
+        UpdateChannel::Off => empty("off", None, None),
+
+        UpdateChannel::Store => {
+            let store = UpdateStateStore::new(app);
+            let mut state = store.load();
+            match update::check_store_update(app).await {
+                Ok(outcome) => {
+                    // 任何一次成功都清零；原本为 0 就不写盘
+                    if state.store_consecutive_failures != 0 || state.last_store_hresult.is_some() {
+                        state.store_consecutive_failures = 0;
+                        state.last_store_hresult = None;
+                        store.save(&state);
+                    }
+                    serde_json::json!({
+                        "channel": "store",
+                        "has_update": outcome.has_update,
+                        "current": current_version,
+                        "latest": serde_json::Value::Null,
+                        "url": "",
+                        "body": "",
+                        "mandatory": outcome.mandatory,
+                        "is_fallback": false,
+                        "error": serde_json::Value::Null,
+                        "hresult": serde_json::Value::Null,
+                    })
+                }
+                Err(e) => {
+                    let hresult = e.hresult();
+                    log_update(
+                        app,
+                        &format!(
+                            "商店更新查询失败：{}（HRESULT {}）",
+                            e.message(),
+                            hresult.as_deref().unwrap_or("无")
+                        ),
+                    );
+                    if manual {
+                        // 手动检查失败不计入自动降级阈值，前端据此显示「打开微软商店」出口
+                        return empty("store", Some("store_check_failed".to_string()), hresult);
+                    }
+                    state.store_consecutive_failures =
+                        state.store_consecutive_failures.saturating_add(1);
+                    state.last_store_hresult = hresult.clone();
+                    store.save(&state);
+                    if state.store_consecutive_failures < 5 {
+                        return empty("store", None, hresult);
+                    }
+                    // 连续失败兜底：借道 GitHub 探测一次，防永久锁死旧版
+                    let probe = sidecar
+                        .send_command(
+                            "check_update",
+                            serde_json::json!({
+                                "current_version": current_version,
+                                "sources": ["github"],
+                                "force": true,
+                            }),
+                        )
+                        .await;
+                    let Ok(result) = probe else {
+                        return empty("store", None, hresult);
+                    };
+                    let has_update = result
+                        .get("has_update")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let latest = result.get("latest").and_then(|v| v.as_str()).unwrap_or("");
+                    // 同一新版本最多提醒 1 次
+                    if has_update
+                        && !latest.is_empty()
+                        && state.store_fallback_notified_version.as_deref() != Some(latest)
+                    {
+                        state.store_fallback_notified_version = Some(latest.to_string());
+                        store.save(&state);
+                        return serde_json::json!({
+                            "channel": "store",
+                            "has_update": true,
+                            "current": current_version,
+                            "latest": latest,
+                            "url": "",
+                            "body": "",
+                            "mandatory": false,
+                            "is_fallback": true,
+                            "error": serde_json::Value::Null,
+                            "hresult": hresult,
+                        });
+                    }
+                    empty("store", None, hresult)
+                }
+            }
+        }
+
+        UpdateChannel::Github => {
+            match sidecar
+                .send_command(
+                    "check_update",
+                    serde_json::json!({
+                        "current_version": current_version,
+                        // Gitee 是同一渠道内的镜像源，不是独立渠道
+                        "sources": ["github", "gitee"],
+                        "force": force,
+                    }),
+                )
+                .await
+            {
+                Ok(mut value) => {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("channel".into(), serde_json::json!("github"));
+                        obj.insert("mandatory".into(), serde_json::json!(false));
+                        obj.insert("is_fallback".into(), serde_json::json!(false));
+                        obj.entry("hresult").or_insert(serde_json::Value::Null);
+                    }
+                    value
+                }
+                Err(e) => empty("github", Some(e), None),
+            }
+        }
+    }
+}
+
 #[tauri::command]
 async fn check_update(
+    app: tauri::AppHandle,
     sidecar: State<'_, SidecarManager>,
     current_version: String,
     force: Option<bool>,
@@ -848,6 +1028,11 @@ async fn check_update(
             }),
         )
         .await
+}
+
+#[tauri::command]
+async fn open_store_page() -> Result<&'static str, String> {
+    update::open_store_page_impl().await
 }
 
 #[tauri::command]
@@ -935,20 +1120,19 @@ async fn save_guard_settings(
 
 // ── Microsoft Store Detection ──
 
+/// 是否为微软商店正式签名版（供前端与更新检查使用）。
+///
+/// 判定收口在 `update` 模块：Win32 包身份 → Identity.Name → 商店签名。
+/// 绿色包、Inno 安装包与自签名侧载 MSIX 都会回退 GitHub。
 #[tauri::command]
 fn is_store_version() -> bool {
-    let exe_path = std::env::current_exe().ok();
-    if let Some(path) = exe_path {
-        let path_str = path.to_string_lossy().to_lowercase();
-        // 检测条件：
-        // 1. 路径包含 "windowsapps"（微软商店标准路径）
-        // 2. 路径包含 "553787e6.hancast"（MSIX Identity Name）
-        // 3. 路径包含 "build-msix"（本地 MSIX 注册安装）
-        return path_str.contains("windowsapps")
-            || path_str.contains("553787e6.hancast")
-            || path_str.contains("build-msix");
-    }
-    false
+    update::is_store_build()
+}
+
+/// 更新渠道：`github`｜`store`｜`off`（`off` 仅来自调试环境变量）。
+#[tauri::command]
+fn get_update_channel() -> &'static str {
+    update::channel().as_str()
 }
 
 // ── MPV Management ──
@@ -1541,23 +1725,9 @@ async fn frontend_log(
 async fn export_logs(app: tauri::AppHandle) -> Result<bool, String> {
     use tauri_plugin_dialog::DialogExt;
 
-    // 获取日志文件路径（跨平台，与 Python 后端 logger.py 一致）
-    let log_path = if cfg!(target_os = "windows") {
-        // Windows: %APPDATA%/HanCast/logs/hancast.log
-        let app_data = std::env::var("APPDATA")
-            .map_err(|_| "无法获取 APPDATA 目录".to_string())?;
-        PathBuf::from(app_data).join("HanCast").join("logs").join("hancast.log")
-    } else if cfg!(target_os = "macos") {
-        // macOS: ~/Library/Application Support/HanCast/logs/hancast.log
-        let home = std::env::var("HOME")
-            .map_err(|_| "无法获取 HOME 目录".to_string())?;
-        PathBuf::from(home).join("Library").join("Application Support").join("HanCast").join("logs").join("hancast.log")
-    } else {
-        // Linux: ~/.config/hancast/logs/hancast.log
-        let home = std::env::var("HOME")
-            .map_err(|_| "无法获取 HOME 目录".to_string())?;
-        PathBuf::from(home).join(".config").join("hancast").join("logs").join("hancast.log")
-    };
+    // 与 Python 端 utils/logger.py 指向同一个文件：
+    //   Windows: %APPDATA%\HanCast\logs\hancast.log
+    let log_path = hancast_data_dir().join("logs").join("hancast.log");
 
     if !log_path.exists() {
         return Err("日志文件不存在".to_string());
@@ -1593,6 +1763,15 @@ async fn export_logs(app: tauri::AppHandle) -> Result<bool, String> {
 
 /// 托盘菜单项：复制当前投屏地址（固定文本，有 URL 时可点击）
 const CAST_URL_LABEL: &str = "复制当前投屏地址";
+
+/// 托盘菜单里显示的投屏协议（只读，切换只在设置页进行）
+fn protocol_menu_label(protocol: &str) -> String {
+    match protocol {
+        "dlna" => "投屏协议：DLNA".to_string(),
+        "nva" => "投屏协议：哔哩必连".to_string(),
+        _ => "投屏协议：—".to_string(),
+    }
+}
 
 /// MSIX StartupTask ID（与 AppxManifest.xml 中的 TaskId 一致）
 #[cfg(target_os = "windows")]
@@ -1660,7 +1839,7 @@ async fn set_autostart_msix(_enabled: bool) -> Result<(), String> {
 
 /// 统一获取开机自启状态（根据环境自动选择实现）
 async fn get_autostart_state(app: &tauri::AppHandle) -> bool {
-    if is_store_version() {
+    if update::has_msix_identity() {
         get_autostart_msix().await.unwrap_or(false)
     } else {
         app.autolaunch().is_enabled().unwrap_or(false)
@@ -1669,7 +1848,7 @@ async fn get_autostart_state(app: &tauri::AppHandle) -> bool {
 
 #[tauri::command]
 async fn get_autostart(app: tauri::AppHandle) -> Result<bool, String> {
-    if is_store_version() {
+    if update::has_msix_identity() {
         // MSIX 环境：使用 WinRT StartupTask API
         get_autostart_msix().await
     } else {
@@ -1682,7 +1861,7 @@ async fn get_autostart(app: tauri::AppHandle) -> Result<bool, String> {
 
 #[tauri::command]
 async fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
-    if is_store_version() {
+    if update::has_msix_identity() {
         // MSIX 环境：使用 WinRT StartupTask API（参数通过 uap10:Parameters 传递）
         set_autostart_msix(enabled).await?;
     } else {
@@ -1709,12 +1888,16 @@ fn update_tray_menu(
     tray_id: &str,
     url: &str,
     autostart_enabled: bool,
+    protocol: &str,
 ) {
     if let Some(tray) = app.tray_by_id(tray_id) {
         // 这里在常驻异步任务里每秒被调用一次：任何一个 `unwrap()` 失败都会让
         // panic 穿出 spawn 的循环，从此托盘菜单（复制地址、开机自启勾选）不再
         // 更新，而且没有任何提示。失败只记一条 stderr，下一轮还会再试。
         let rebuilt: tauri::Result<()> = (|| {
+            let protocol_item = MenuItemBuilder::with_id("protocol", protocol_menu_label(protocol))
+                .enabled(false)
+                .build(app)?;
             let new_item = MenuItemBuilder::with_id("copy_cast_url", CAST_URL_LABEL)
                 .enabled(!url.is_empty())
                 .build(app)?;
@@ -1724,6 +1907,7 @@ fn update_tray_menu(
                 .build(app)?;
             let quit_item = MenuItemBuilder::with_id("quit", "退出").build(app)?;
             let new_menu = MenuBuilder::new(app)
+                .item(&protocol_item)
                 .item(&new_item)
                 .item(&show_item)
                 .item(&autostart_item)
@@ -1781,7 +1965,7 @@ pub fn run() {
                 let app_handle = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let current = get_autostart_state(&app_handle).await;
-                    if is_store_version() {
+                    if update::has_msix_identity() {
                         set_autostart_msix(!current).await.ok();
                     } else {
                         if current {
@@ -1797,22 +1981,13 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            // 初始化会话日志（每次启动清空旧日志）
-            let log_dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join("logs");
-            let logger = SessionLogger::new(&log_dir);
+            // 初始化会话日志（写入与 sidecar 共用的 %APPDATA%\HanCast\logs\hancast.log）
+            let logger = SessionLogger::new(&hancast_data_dir().join("logs"));
             logger.log("=== HanCast 启动 ===");
             app.manage(logger);
 
-            // 加载窗口配置
-            let config_path = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join("window_config.json");
+            // 加载窗口配置（与 Python 端配置同目录，避免出现第二套数据目录）
+            let config_path = hancast_data_dir().join("window_config.json");
 
             let window_config_state = WindowConfigState::load(&config_path);
 
@@ -1832,14 +2007,23 @@ pub fn run() {
             }
 
             // 恢复窗口尺寸（窗口默认隐藏，设置好后再显示，避免闪烁）
+            let mut window_size_msg: Option<String> = None;
             if let Some(window) = app.get_webview_window("main") {
                 let config = window_config_state.get_config();
+                let scale = window.scale_factor().unwrap_or(1.0);
 
                 // 最小尺寸保护（防止配置丢失时窗口变成 1x1）
-                const MIN_WIDTH: u32 = 346;
-                const MIN_HEIGHT: u32 = 472;
-                let width = (config.width as u32).max(MIN_WIDTH);
-                let height = (config.height as u32).max(MIN_HEIGHT);
+                const MIN_WIDTH: u32 = 336;
+                const MIN_HEIGHT: u32 = 480;
+                // 无历史记录时回落到 tauri.conf 的逻辑默认尺寸，按当前缩放换算成物理像素，
+                // 否则在 125%/150% 缩放下窗口会比设计尺寸小一截
+                const DEFAULT_LOGICAL_WIDTH: f64 = 434.0;
+                const DEFAULT_LOGICAL_HEIGHT: f64 = 634.0;
+
+                let stored_width = if config.width > 0.0 { config.width } else { DEFAULT_LOGICAL_WIDTH * scale };
+                let stored_height = if config.height > 0.0 { config.height } else { DEFAULT_LOGICAL_HEIGHT * scale };
+                let width = (stored_width as u32).max(MIN_WIDTH);
+                let height = (stored_height as u32).max(MIN_HEIGHT);
 
                 // 设置窗口尺寸
                 let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize {
@@ -1848,8 +2032,13 @@ pub fn run() {
                 }));
 
                 // 打印窗口尺寸（启动时一次性记录）
+                let msg = format!(
+                    "窗口尺寸: {}x{} px (config: {}x{}, scale: {:.2}, min: {}x{})",
+                    width, height, config.width, config.height, scale, MIN_WIDTH, MIN_HEIGHT
+                );
                 let logger = app.state::<SessionLogger>();
-                logger.log(&format!("窗口尺寸: {}x{} px (config: {}x{}, min: {}x{})", width, height, config.width, config.height, MIN_WIDTH, MIN_HEIGHT));
+                logger.log(&msg);
+                window_size_msg = Some(msg);
 
                 // 禁用最大化（阻止双击标题栏最大化）
                 window.set_maximizable(false).ok();
@@ -1860,10 +2049,18 @@ pub fn run() {
                 window.on_window_event(move |event| {
                     match event {
                         tauri::WindowEvent::Resized(size) => {
+                            // 最小化时系统上报 0x0（Windows 的 SIZE_MINIMIZED），
+                            // 若把它钳到最小尺寸再持久化，下次启动窗口就会缩到最小尺寸；
+                            // 低于最小尺寸的同理，都不是用户拖动产生的有效尺寸。
+                            if size.width == 0 || size.height == 0 {
+                                return;
+                            }
+                            if size.width < MIN_WIDTH || size.height < MIN_HEIGHT {
+                                return;
+                            }
                             let mut config = window_config_clone.get_config();
-                            // 保存时也强制最小尺寸保护
-                            config.width = (size.width as f64).max(346.0);
-                            config.height = (size.height as f64).max(472.0);
+                            config.width = size.width as f64;
+                            config.height = size.height as f64;
                             window_config_clone.update_and_save(config);
                         }
                         // 拦截关闭请求，隐藏到托盘而不是真正关闭
@@ -1897,6 +2094,15 @@ pub fn run() {
             })?;
             app.manage(sidecar);
 
+            // 同步启动窗口尺寸到 sidecar 日志（导出的日志中可见）
+            if let Some(msg) = window_size_msg {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let sidecar = handle.state::<SidecarManager>();
+                    let _ = sidecar.send_command("log", serde_json::json!({"msg": msg})).await;
+                });
+            }
+
             // Initialize cast URL state
             let cast_url = Arc::new(Mutex::new(String::new()));
             app.manage(CastUrlState {
@@ -1904,6 +2110,9 @@ pub fn run() {
             });
 
             // Build tray menu
+            let protocol_item = MenuItemBuilder::with_id("protocol", protocol_menu_label(""))
+                .enabled(false)
+                .build(app)?;
             let cast_url_item = MenuItemBuilder::with_id("copy_cast_url", CAST_URL_LABEL)
                 .enabled(false)
                 .build(app)?;
@@ -1915,6 +2124,7 @@ pub fn run() {
             let quit = MenuItemBuilder::with_id("quit", "退出")
                 .build(app)?;
             let menu = MenuBuilder::new(app)
+                .item(&protocol_item)
                 .item(&cast_url_item)
                 .item(&show)
                 .item(&autostart_item)
@@ -2000,6 +2210,8 @@ pub fn run() {
                 let mut last_url = String::new();
                 let mut last_autostart = get_autostart_state(&app_handle).await;
 
+                let mut last_protocol = String::new();
+
                 let (autostart_tx, mut autostart_rx) =
                     tokio::sync::mpsc::channel::<bool>(8);
                 let listen_handle = app_handle.clone();
@@ -2013,37 +2225,43 @@ pub fn run() {
                     tokio::time::interval(std::time::Duration::from_secs(1));
                 // 首次 tick 立即执行
                 ticker.tick().await;
-
                 loop {
                     tokio::select! {
                         _ = ticker.tick() => {
-                            // Call sidecar to get current cast URL
+                            // 一次 IPC 同时取 URL 与协议
                             let sidecar = app_handle.state::<SidecarManager>();
-                            let new_url = match sidecar
+                            let snapshot = match sidecar
                                 .send_command("get_cast_url", serde_json::json!({}))
                                 .await
                             {
-                                Ok(val) => val
-                                    .get("url")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                                Err(_) => String::new(),
+                                Ok(val) => val,
+                                Err(_) => serde_json::Value::Null,
                             };
+                            let new_url = snapshot
+                                .get("url")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let cur_protocol = snapshot
+                                .get("protocol")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| last_protocol.clone());
 
-                            if new_url != last_url {
+                            if new_url != last_url || cur_protocol != last_protocol {
                                 last_url = new_url.clone();
+                                last_protocol = cur_protocol.clone();
                                 // Update state for clipboard copy
                                 if let Some(state) = app_handle.try_state::<CastUrlState>() {
                                     *lock_ignore_poison(&state.url) = new_url.clone();
                                 }
-                                update_tray_menu(&app_handle, &tray_id.0, &new_url, last_autostart);
+                                update_tray_menu(&app_handle, &tray_id.0, &new_url, last_autostart, &cur_protocol);
                             }
                         }
                         Some(enabled) = autostart_rx.recv() => {
                             if enabled != last_autostart {
                                 last_autostart = enabled;
-                                update_tray_menu(&app_handle, &tray_id.0, &last_url, enabled);
+                                update_tray_menu(&app_handle, &tray_id.0, &last_url, enabled, &last_protocol);
                             }
                         }
                     }
@@ -2146,6 +2364,8 @@ pub fn run() {
             set_log_level,
             frontend_log,
             is_store_version,
+            get_update_channel,
+            open_store_page,
             get_autostart,
             set_autostart,
         ])

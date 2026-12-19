@@ -2,13 +2,15 @@
 SSDP 服务
 
 关键行为:
-- 注册 6 个 SSDP 条目 (rootdevice, uuid, device, 3个service)
+- 单台设备按当前投屏协议注册条目：NVA 7 条（多一条 NirvanaControl），DLNA 6 条；
+  LOCATION 全部指向同一份 /description.xml
 - 每 30 秒发送 NOTIFY 广播（与 CACHE-CONTROL max-age=66 匹配）
 - CACHE-CONTROL: max-age=66
 - 使用 per-interface Sock 类发送多播
 - M-SEARCH 响应通过监听 socket 发送
 """
 
+import select
 import socket
 import sys
 import threading
@@ -18,7 +20,9 @@ import time
 from email.utils import formatdate
 from lxml import etree
 from typing import Dict, List, Optional, Callable
-from .models.device import Device
+from .models.device import Device, find_avtransport_control_url
+from .protocol.nva.constants import SERVICE_TYPE as NVA_SERVICE_TYPE
+from .utils.config import DEFAULT_PROTOCOL, PROTOCOL_NVA
 from .params import get as param
 
 logger = logging.getLogger("hancast.ssdp")
@@ -29,6 +33,7 @@ logger = logging.getLogger("hancast.ssdp")
 # 且日志只有超时。DLNA 是链路内协议，本来也不该经路任何代理。
 _NO_PROXY = {"http": "", "https": ""}
 
+SSDP_MX = 3
 SSDP_PORT = 1900
 SSDP_ADDR = '239.255.255.250'
 SERVER_ID = 'SSDP Server'
@@ -148,6 +153,8 @@ class SSDPService:
         self._friendly_name = friendly_name
         self._port = port
         self._usn = usn or f"uuid:{self._generate_uuid()}"
+        # 与 Config.DEFAULT_PROTOCOL 保持一致；使用方应显式 set_protocol()
+        self._protocol = DEFAULT_PROTOCOL
         self._ip = self._get_local_ip()
         # SERVER 头按运行平台和真实版本号组装（此前硬编码 Windows/10 + 2.0）
         from .utils.platform_info import build_server_info
@@ -364,34 +371,54 @@ class SSDPService:
             self._ip = self._get_local_ip()
             self.start()
 
+    def set_protocol(self, protocol: str) -> None:
+        """设置投屏协议；下次 _register 按新身份发条目。"""
+        self._protocol = protocol
+
+    def reload(self) -> None:
+        """协议热切换：先撤掉旧条目，再注册并广播新条目。"""
+        self._do_byebye()
+        self._register()
+        self._do_notify()
+        logger.info("SSDP 已重载 (protocol=%s, entries=%d)",
+                    self._protocol, len(self._known))
+
     def _register(self):
-        """注册 6 个 SSDP 条目"""
+        """按当前投屏协议注册单台设备的 SSDP 条目。
+
+        NVA：7 条，多一条 NirvanaControl ST，B 站 App 靠它识别小电视；
+        DLNA：6 条，只有标准渲染器服务。所有条目共用同一个 UDN 和同一份
+        /description.xml，LOCATION 完全一致。
+        """
         location = 'http://{{}}:{}/description.xml'.format(self._port)
         usn = self._usn  # e.g. "uuid:82b37828-..."
 
         devices = [
-            f'{usn}::upnp:rootdevice',
-            f'{usn}',
-            f'{usn}::urn:schemas-upnp-org:device:MediaRenderer:1',
-            f'{usn}::urn:schemas-upnp-org:service:RenderingControl:1',
-            f'{usn}::urn:schemas-upnp-org:service:ConnectionManager:1',
-            f'{usn}::urn:schemas-upnp-org:service:AVTransport:1',
+            (f'{usn}::upnp:rootdevice', location),
+            (f'{usn}', location),
+            (f'{usn}::urn:schemas-upnp-org:device:MediaRenderer:1', location),
+            (f'{usn}::urn:schemas-upnp-org:service:AVTransport:1', location),
+            (f'{usn}::urn:schemas-upnp-org:service:RenderingControl:1', location),
+            (f'{usn}::urn:schemas-upnp-org:service:ConnectionManager:1', location),
         ]
+        if self._protocol == PROTOCOL_NVA:
+            devices.append((f'{usn}::{NVA_SERVICE_TYPE}', location))
 
         self._known = {}
-        for device_usn in devices:
-            # ST = USN 第 43 个字符之后的内容，如果是空则用完整 USN
-            st = device_usn[43:] if len(device_usn) > 43 and device_usn[43:] != '' else device_usn
+        for device_usn, target_location in devices:
+            # ST = USN 中 `::` 之后的部分；没有 `::` 时就是 uuid 本身
+            st = device_usn.split('::', 1)[1] if '::' in device_usn else device_usn
             self._known[device_usn] = {
                 'USN': device_usn,
-                'LOCATION': location,
+                'LOCATION': target_location,
                 'ST': st,
                 'EXT': '',
                 'SERVER': self._server_info,
                 'CACHE-CONTROL': 'max-age=66',
             }
 
-        logger.info(f"Registered as DLNA Renderer: {self._usn}")
+        logger.info("Registered SSDP entries: %d (protocol=%s, uuid=%s)",
+                    len(self._known), self._protocol, self._usn)
 
     def _run_ssdp(self):
         """SSDP 主循环"""
@@ -540,11 +567,16 @@ class SSDPService:
                      (host, port, st))
 
         for i in self._known.values():
-            if i['ST'] == st or st == 'ssdp:all':
+            if i['ST'] == st or st == 'ssdp:all' or (
+                    st.startswith('urn:app-bilibili-com') and i['ST'] == NVA_SERVICE_TYPE):
                 response = ['HTTP/1.1 200 OK']
 
+                # 放宽匹配时把 ST 回写成请求值：严格的 UPnP 客户端会按 ST 比对，
+                # 回自己的 NirvanaControl:3 会被直接丢弃
+                entry = i if i['ST'] == st or st == 'ssdp:all' else dict(i, ST=st)
+
                 usn = None
-                for k, v in i.items():
+                for k, v in entry.items():
                     if k == 'USN':
                         usn = v
                     response.append('%s: %s' % (k, v))
@@ -711,6 +743,9 @@ class SSDPService:
 
     def _register_found_device(self, device: Device, via: str = "NOTIFY") -> None:
         """把发现到的设备并入设备表（保留用户改名，只在新增时通知前端）"""
+        if device.id == self._usn:
+            # 自己的监听可能回应自己发出的搜索，不要把自己列成投屏目标
+            return
         if self._should_ignore_device and self._should_ignore_device(device.id):
             logger.debug(f"Ignoring hidden device: {device.name} ({device.id})")
             return
@@ -740,7 +775,6 @@ class SSDPService:
             for device in self._devices.values():
                 if device.location == location:
                     self._mark_seen(device.id)
-                    return
 
     def _forget_device(self, device: Device, reason: str) -> None:
         """从设备表摘掉一台设备并通知前端（前端在 device_lost 上只做过滤）"""
@@ -948,11 +982,14 @@ class SSDPService:
         if not self._scan_lock.acquire(blocking=False):
             logger.debug("M-SEARCH scan already in progress, skipping")
             return
-        try:
-            threading.Thread(target=self._send_msearch, daemon=True).start()
-        finally:
-            # 注意：锁由 _send_msearch 结束时释放，这里不释放
-            pass
+
+        def _run():
+            try:
+                self._send_msearch()
+            finally:
+                self._scan_lock.release()
+
+        threading.Thread(target=_run, daemon=True).start()
 
     def _send_msearch(self):
         # 搜索多种设备类型以提高发现率
@@ -961,88 +998,130 @@ class SSDPService:
             "urn:schemas-upnp-org:device:MediaRenderer:2",
             "ssdp:all",
         ]
-
-        sock = None
+        mx = int(param("discovery.ssdp_mx"))
+        socks = []
         try:
-            mx = int(param("discovery.ssdp_mx"))
-            ttl = int(param("discovery.multicast_ttl"))
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, ttl)
-            # 允许发子网广播（组播被阻断时的回退通道）
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            # 选定接口时绑定该网卡：多接口机器（VPN/热点）不绑定会按路由表
-            # 选出口，M-SEARCH 可能从错误网段发出
-            if self.preferred_ip:
+            for ip in self._search_interfaces():
+                sock = self._open_search_socket(ip)
+                if sock is None:
+                    continue
+                socks.append(sock)
                 try:
-                    sock.bind((self.preferred_ip, 0))
-                except OSError as e:
-                    logger.debug(
-                        f"Cannot bind M-SEARCH socket to {self.preferred_ip}: {e}")
-            sock.settimeout(mx + 1)
-
-            def _build(st: str) -> bytes:
-                return (
-                    "M-SEARCH * HTTP/1.1\r\n"
-                    f"HOST: {SSDP_ADDR}:{SSDP_PORT}\r\n"
-                    "MAN: \"ssdp:discover\"\r\n"
-                    f"MX: {mx}\r\n"
-                    f"ST: {st}\r\n"
-                    "\r\n"
-                ).encode()
-
-            # 先试标准组播。部分系统（VPN 接管路由、NECP 策略等）会禁止
-            # UDP 组播，此时内核返回 EHOSTUNREACH/ENETUNREACH。
-            multicast_ok = True
-            try:
-                for st in search_types:
-                    logger.debug(f"Sending M-SEARCH for {st}")
-                    sock.sendto(_build(st), (SSDP_ADDR, SSDP_PORT))
-            except OSError as e:
-                multicast_ok = False
-                if not self._msearch_warned:
-                    self._msearch_warned = True
-                    logger.warning(
-                        "SSDP 组播不可用（%s），回退到子网广播发现设备。"
-                        "部分设备可能不响应广播的 M-SEARCH。", e)
-
-            # 组播不通时，用各接口的子网广播地址重发（SSDP 兼容做法）
-            if not multicast_ok:
-                self._discovery_via = "broadcast"
-                sent_to = []
-                for ip, mask in self.ip_list:
-                    bcast = self._get_broadcast_ip(ip, mask)
-                    if not bcast:
-                        continue
                     for st in search_types:
-                        try:
-                            sock.sendto(_build(st), (bcast, SSDP_PORT))
-                        except OSError as e:
-                            logger.debug(
-                                "broadcast M-SEARCH to %s failed: %s", bcast, e)
-                    sent_to.append(bcast)
-                if sent_to:
-                    logger.info(
-                        "已通过子网广播发送 M-SEARCH: %s（组播被系统阻断，"
-                        "广播发现的设备能力与客户端软件一致）", ", ".join(sent_to))
-            else:
-                self._discovery_via = "multicast"
-
-            # 组播可用则复位，便于下次真断时还能再报
-            if multicast_ok:
-                self._msearch_warned = False
-
-            while self._running:
-                try:
-                    data, addr = sock.recvfrom(4096)
-                    self._parse_response(data.decode(), addr)
-                except socket.timeout:
-                    break
+                        message = (
+                            "M-SEARCH * HTTP/1.1\r\n"
+                            f"HOST: {SSDP_ADDR}:{SSDP_PORT}\r\n"
+                            "MAN: \"ssdp:discover\"\r\n"
+                            f"MX: {mx}\r\n"
+                            f"ST: {st}\r\n"
+                            "\r\n"
+                        )
+                        logger.debug(f"Sending M-SEARCH for {st} via {ip}")
+                        sock.sendto(message.encode(), (SSDP_ADDR, SSDP_PORT))
+                except OSError as e:
+                    # 组播被系统阻断时回退到这块网卡的子网广播（部分设备只回广播）
+                    mask = next((m for addr, m in self.ip_list if addr == ip), None)
+                    bcast = self._get_broadcast_ip(ip, mask) if mask else None
+                    if not bcast:
+                        logger.debug(f"M-SEARCH send failed on {ip}: {e}")
+                        continue
+                    try:
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                        for st in search_types:
+                            message = (
+                                "M-SEARCH * HTTP/1.1\r\n"
+                                f"HOST: {SSDP_ADDR}:{SSDP_PORT}\r\n"
+                                "MAN: \"ssdp:discover\"\r\n"
+                                f"MX: {mx}\r\n"
+                                f"ST: {st}\r\n"
+                                "\r\n"
+                            )
+                            sock.sendto(message.encode(), (bcast, SSDP_PORT))
+                        self._discovery_via = "broadcast"
+                        if not self._msearch_warned:
+                            self._msearch_warned = True
+                            logger.warning(
+                                "SSDP 组播不可用（%s），回退到子网广播发现设备。", e)
+                    except OSError as e2:
+                        logger.debug(
+                            f"M-SEARCH send failed on {ip} (multicast: {e}, broadcast: {e2})")
+            self._collect_search_responses(socks, mx + 1)
         except Exception as e:
             logger.error(f"M-SEARCH error: {e}")
         finally:
-            if sock is not None:
+            for sock in socks:
                 sock.close()
-            self._scan_lock.release()
+
+    def _search_interfaces(self):
+        """返回搜索要用的本机地址，每块网卡一个。
+
+        选定网卡时只搜那块；否则在所有非回环的 IPv4 地址上各发一遍，避免
+        默认路由落在虚拟网卡时局域网设备收不到搜索。"""
+        if self.preferred_ip:
+            return [self.preferred_ip]
+        addresses = []
+        try:
+            import netifaces
+            for name in netifaces.interfaces():
+                for addr in netifaces.ifaddresses(name).get(netifaces.AF_INET, []):
+                    ip = addr.get('addr', '')
+                    if ip and not ip.startswith('127.') and ip not in addresses:
+                        addresses.append(ip)
+        except Exception as e:
+            logger.debug(f"List interfaces failed, falling back to gateways: {e}")
+        # 枚举不到时退回监听用的网卡列表，最后才用默认路由的地址
+        return (addresses or [ip for ip, _mask in self.ip_list]
+                or [ip for ip, _mask in self._get_all_interfaces()])
+
+    def _open_search_socket(self, ip):
+        """打开从 ip 所在网卡发出的搜索套接字，网卡不可用时返回 None"""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            ttl = int(param("discovery.multicast_ttl"))
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, ttl)
+            sock.bind((ip, 0))
+            try:
+                sock.setsockopt(
+                    socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
+            except OSError as e:
+                # 绑定地址通常已决定出口网卡，设置失败不放弃这块网卡
+                logger.debug(f"IP_MULTICAST_IF on {ip}: {e}")
+            return sock
+        except OSError as e:
+            sock.close()
+            logger.debug(f"M-SEARCH skipped on {ip}: {e}")
+            return None
+
+    def _collect_search_responses(self, socks, timeout):
+        """在 timeout 秒内收齐应答后再解析。解析要同步取设备描述，边收边解析
+        会堵住接收；同一份描述会被每条 USN 各应答一次，按 LOCATION 去重。"""
+        responses = {}
+        deadline = time.time() + timeout
+        while socks and self._running:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            ready, _readable, _writable = select.select(socks, [], [], min(remaining, 0.5))
+            for sock in ready:
+                try:
+                    data, addr = sock.recvfrom(4096)
+                except OSError:
+                    continue
+                responses.setdefault(self._response_location(data) or data, (data, addr))
+        for data, addr in responses.values():
+            # 个别设备（路由器、打印机）的应答不是 UTF-8；解码或解析失败只丢这一条
+            try:
+                self._parse_response(data.decode(errors='replace'), addr)
+            except Exception as e:
+                logger.debug(f"M-SEARCH response ignored: {e}")
+
+    @staticmethod
+    def _response_location(data: bytes) -> str:
+        for line in data.decode(errors='replace').split('\r\n'):
+            key, _, value = line.partition(':')
+            if key.strip().upper() == 'LOCATION':
+                return value.strip()
+        return ''
 
     def _parse_response(self, data: str, addr: tuple):
         headers = {}
@@ -1213,10 +1292,14 @@ class SSDPService:
             logger.debug(f"Parsed device: {friendly_name} ({device_type}) at {ip}:{port}"
                          f" [via {self._discovery_via}]")
 
+            # 控制地址相对于描述文档地址解析；没有 LOCATION 时沿用旧的 /description.xml 假设
+            base_url = location or f"http://{ip}:{port}/description.xml"
             return Device(
                 id=udn, name=friendly_name, device_type=device_type,
                 ip=ip, port=port, status="online",
-                model_name=model_name, udn=udn, location=location,
+                model_name=model_name, udn=udn,
+                location=location,
+                control_url=find_avtransport_control_url(root, base_url),
             )
         except Exception as e:
             self._note_rejected_target(

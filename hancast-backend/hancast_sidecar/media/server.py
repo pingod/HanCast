@@ -67,6 +67,18 @@ def upstream_get(url: str, **kwargs):
         return http_requests.get(url, **{**kwargs, "proxies": _NO_PROXY})
 
 
+def upstream_head(url: str, **kwargs):
+    """HEAD 版本的上游请求，同样带本地代理失效回退（设备用 HEAD 探内容能力）"""
+    try:
+        return http_requests.head(url, allow_redirects=True, **kwargs)
+    except http_requests.RequestException as e:
+        if kwargs.get("proxies") is not None or not _proxy_broken(e):
+            raise
+        logger.info(f"本地代理不可用（{type(e).__name__}），改用直连重试")
+        return http_requests.head(url, allow_redirects=True,
+                                  **{**kwargs, "proxies": _NO_PROXY})
+
+
 def _is_private_host(host: str) -> bool:
     h = (host or "").lower()
     if h in ("localhost", "0.0.0.0"):
@@ -254,6 +266,10 @@ def _rewrite_playlist(text: str, base_url: str, headers: dict) -> str:
         out.append(_local(urljoin(base_url, stripped)))
     return "\n".join(out) + "\n"
 
+# DLNA 内容能力声明: 支持按字节分段读取。
+# 有的渲染器 (如三星显示器) 要在 HEAD 响应里看到它才开放拖动进度
+DLNA_CONTENT_FEATURES = "DLNA.ORG_OP=01;DLNA.ORG_CI=0"
+
 
 class MediaHandler(BaseHTTPRequestHandler):
     """媒体文件 HTTP 处理器"""
@@ -291,7 +307,12 @@ class MediaHandler(BaseHTTPRequestHandler):
         return path
 
     def do_HEAD(self):
-        """处理 HEAD 请求 (DLNA 设备用来探测文件)"""
+        """处理 HEAD 请求 (DLNA 设备用来探测文件, 并据此决定能否拖动)"""
+        # 代理路由: /proxy/{hash}?url=xxx
+        if self.path.startswith("/proxy/"):
+            self._handle_proxy()
+            return
+
         file_path = self.served_files.get(self.path.split("?")[0])
         if not file_path or not os.path.exists(file_path):
             self.send_error(404)
@@ -304,6 +325,7 @@ class MediaHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", mime_type)
         self.send_header("Content-Length", str(file_size))
         self.send_header("Accept-Ranges", "bytes")
+        self.send_header("contentFeatures.dlna.org", DLNA_CONTENT_FEATURES)
         self.end_headers()
 
     def do_GET(self):
@@ -321,11 +343,19 @@ class MediaHandler(BaseHTTPRequestHandler):
         file_size = os.path.getsize(file_path)
         mime_type = self._guess_mime(file_path)
 
-        # 处理 Range 请求；解析失败/无效时回退全量 200（兼容性优先）
-        range_header = self.headers.get("Range")
-        range_result = self._parse_range(range_header, file_size) if range_header else None
-        if range_result:
-            start, end = range_result
+        # 处理 Range 请求
+        range_header = self.headers.get("Range", "").strip()
+        range_match = re.fullmatch(r"bytes=([0-9]*)-([0-9]*)", range_header, re.IGNORECASE)
+        if range_match and any(range_match.groups()):
+            first, last = range_match.groups()
+            byte_range = self._parse_range(first, last, file_size)
+            if byte_range is None:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{file_size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            start, end = byte_range
             self.send_response(206)
             self.send_header("Content-Type", mime_type)
             self.send_header(
@@ -334,6 +364,7 @@ class MediaHandler(BaseHTTPRequestHandler):
             )
             self.send_header("Content-Length", str(end - start + 1))
             self.send_header("Accept-Ranges", "bytes")
+            self.send_header("contentFeatures.dlna.org", DLNA_CONTENT_FEATURES)
             self.end_headers()
 
             with open(file_path, "rb") as f:
@@ -353,6 +384,7 @@ class MediaHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", mime_type)
             self.send_header("Content-Length", str(file_size))
             self.send_header("Accept-Ranges", "bytes")
+            self.send_header("contentFeatures.dlna.org", DLNA_CONTENT_FEATURES)
             self.end_headers()
 
             with open(file_path, "rb") as f:
@@ -362,41 +394,22 @@ class MediaHandler(BaseHTTPRequestHandler):
                     except (ConnectionResetError, BrokenPipeError):
                         return  # 客户端断开，静默退出
 
-    def _parse_range(self, header: str, file_size: int):
-        """解析 Range 头，返回 (start, end) 或 None（无效时回退全量）
+    def _parse_range(self, first: str, last: str, file_size: int) -> tuple[int, int] | None:
+        max_digits = len(str(file_size))
 
-        只支持单个 bytes 范围；多范围、非法格式、越界值统一返回 None。
-        """
-        try:
-            if not header or not header.lower().startswith("bytes="):
-                return None
-            range_spec = header[6:].strip()
-            # 多范围请求（逗号分隔）不支持，回退全量
-            if "," in range_spec:
-                return None
-            if range_spec.startswith("-"):
-                # 后缀范围: bytes=-N → 最后 N 个字节
-                n = int(range_spec[1:])
-                if n <= 0:
-                    return None
-                start = max(file_size - n, 0)
-                end = file_size - 1
-            elif range_spec.endswith("-"):
-                # 前缀范围: bytes=N- → 从 N 到结尾
-                start = int(range_spec[:-1])
-                end = file_size - 1
-            else:
-                start, end = range_spec.split("-", 1)
-                start, end = int(start), int(end)
+        def offset(value: str) -> int:
+            # 超长十进制偏移已超出文件大小，无需转成整数。
+            digits = value.lstrip("0") or "0"
+            return int(digits) if len(digits) <= max_digits else file_size
 
-            # 钳制到合法范围；start >= file_size 或 start > end 视为无效
-            if start < 0 or end < start or start >= file_size:
-                return None
-            if end >= file_size:
-                end = file_size - 1
-            return start, end
-        except (ValueError, TypeError):
-            return None
+        end = file_size - 1
+        if first:
+            start = offset(first)
+            if last:
+                end = min(offset(last), end)
+        else:
+            start = max(0, file_size - offset(last))
+        return (start, end) if start <= end else None
 
     def _guess_mime(self, path: str) -> str:
         import mimetypes
@@ -445,20 +458,25 @@ class MediaHandler(BaseHTTPRequestHandler):
             headers["Range"] = range_val
 
         try:
-            resp = upstream_get(remote_url, headers=headers, timeout=_upstream_timeout(), stream=True)
-            if resp.status_code >= 400 and _needs_bare_retry(headers):
-                # 另一类站点正好相反：把「页面域的 Referer」当盗链特征拒掉
-                # （file.icve.com.cn 带 4kcz 的 Referer 回 403，裸 UA 才给量）
-                denied = resp.status_code
-                resp.close()
-                logger.info(f"代理带页面头被拒 {denied}，改用裸 UA 重试: {host}")
-                bare = {"User-Agent": desktop_ua()}
-                if range_val:
-                    # 裸头只甩掉防盗链字段，Range 必须原样保留，否则电视的
-                    # 分段请求会拿到整条资源却仍是 206 语义之外的响应
-                    bare["Range"] = range_val
-                resp = upstream_get(remote_url, headers=bare,
-                                    timeout=_upstream_timeout(), stream=True)
+            if getattr(self, "command", "GET") == "HEAD":
+                # 设备先用 HEAD 询问内容能力
+                resp = upstream_head(remote_url, headers=headers,
+                                     timeout=_upstream_timeout())
+            else:
+                resp = upstream_get(remote_url, headers=headers, timeout=_upstream_timeout(), stream=True)
+                if resp.status_code >= 400 and _needs_bare_retry(headers):
+                    # 另一类站点正好相反：把「页面域的 Referer」当盗链特征拒掉
+                    # （file.icve.com.cn 带 4kcz 的 Referer 回 403，裸 UA 才给量）
+                    denied = resp.status_code
+                    resp.close()
+                    logger.info(f"代理带页面头被拒 {denied}，改用裸 UA 重试: {host}")
+                    bare = {"User-Agent": desktop_ua()}
+                    if range_val:
+                        # 裸头只甩掉防盗链字段，Range 必须原样保留，否则电视的
+                        # 分段请求会拿到整条资源却仍是 206 语义之外的响应
+                        bare["Range"] = range_val
+                    resp = upstream_get(remote_url, headers=bare,
+                                        timeout=_upstream_timeout(), stream=True)
         except Exception as e:
             logger.error(f"代理请求失败: {e}")
             self.send_error(502, f"Proxy Error: {e}")
@@ -468,9 +486,28 @@ class MediaHandler(BaseHTTPRequestHandler):
                      f"content-type={resp.headers.get('Content-Type')}, "
                      f"content-length={resp.headers.get('Content-Length')}")
 
+        if getattr(self, "command", "GET") == "HEAD":
+            # 设备先用 HEAD 询问内容能力，没有响应体可转发
+            resp_headers = {
+                "Content-Type": resp.headers.get("Content-Type", "video/mp4"),
+                "Access-Control-Allow-Origin": "*",
+            }
+            for h in ("Content-Range", "Accept-Ranges", "Content-Length"):
+                if h in resp.headers:
+                    resp_headers[h] = resp.headers[h]
+            if (resp_headers.get("Accept-Ranges", "").lower() == "bytes"
+                    or "Content-Range" in resp_headers):
+                resp_headers["contentFeatures.dlna.org"] = DLNA_CONTENT_FEATURES
+            self.send_response(resp.status_code)
+            for k, v in resp_headers.items():
+                self.send_header(k, v)
+            self.end_headers()
+            resp.close()
+            return
         try:
             ctype = resp.headers.get("Content-Type", "")
-            if _looks_like_playlist(ctype, resp.url):
+            resp_url = resp.url if isinstance(getattr(resp, "url", None), str) else remote_url
+            if _looks_like_playlist(ctype, resp_url):
                 self._send_rewritten_playlist(resp, headers)
                 return
 
@@ -532,6 +569,9 @@ class MediaHandler(BaseHTTPRequestHandler):
                     if h in resp.headers:
                         resp_headers[h] = resp.headers[h]
 
+            if (resp_headers.get("Accept-Ranges", "").lower() == "bytes"
+                    or "Content-Range" in resp_headers):
+                resp_headers["contentFeatures.dlna.org"] = DLNA_CONTENT_FEATURES
             self.send_response(out_status)
             for k, v in resp_headers.items():
                 self.send_header(k, v)

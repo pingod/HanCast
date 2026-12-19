@@ -7,7 +7,7 @@ import type { MediaInfo } from '@/types/media'
 import type { CastState, CastUrlInfo } from '@/types/cast'
 import type { AppSettings, NetworkInterfacesInfo, ParamSpec, SaveParamsResult } from '@/types/settings'
 import type { GuardDevicesResponse, GuardSettings } from '@/types/guard'
-import type { UpdateAsset, UpdateApplyResult, UpdateInfo, UpdatePlan, UpdateTask } from '@/types/update'
+import type { UpdateAsset, UpdateApplyResult, UpdateChannel, UpdateInfo, UpdatePlan, UpdateTask } from '@/types/update'
 import type { LogPage, LogQuery } from '@/types/logs'
 import type {
   ScreenSources,
@@ -268,6 +268,7 @@ const MOCK_DEVICES: Device[] = [
 const MOCK_SETTINGS: AppSettings = {
   usn: 'hancast-uuid-001',
   friendly_name: 'HanCast',
+  protocol: 'dlna',
   version: '2.4.15',
   media_port: 8080,
   default_device: null,
@@ -931,8 +932,10 @@ async function mockInvoke<T>(cmd: string, args?: Record<string, unknown>): Promi
       return { ok: true, path: '/mock/updates' } as T
     case 'ignore_update_version':
       return true as T
-    case 'is_store_version':
-      return false as T
+    case 'get_update_channel':
+      return 'github' as T
+    case 'open_store_page':
+      return 'protocol' as T
     case 'export_logs':
       return true as T
     case 'list_screen_sources':
@@ -1828,7 +1831,7 @@ export async function ignoreUpdateVersion(version: string): Promise<boolean> {
   return invoke<boolean>('ignore_update_version', { version })
 }
 
-// ── Microsoft Store Detection ──
+// ── Update Channel ──
 
 // ── 应用内更新（v2.4.12）──
 //
@@ -1898,6 +1901,18 @@ export async function isStoreVersion(): Promise<boolean> {
   } catch {
     return false
   }
+}
+
+/** 进程内判定好的更新渠道（github / store / off） */
+export async function getUpdateChannel(): Promise<UpdateChannel> {
+  const invoke = await initInvoke()
+  return invoke<UpdateChannel>('get_update_channel')
+}
+
+/** 拉起微软商店详情页；返回 "protocol" 或 "web" */
+export async function openStorePage(): Promise<string> {
+  const invoke = await initInvoke()
+  return invoke<string>('open_store_page')
 }
 
 // ── Screen Cast (电脑投屏) ──

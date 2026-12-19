@@ -110,8 +110,14 @@ scripts/claude-backend.bat
 scripts/claude-knowledge.bat
 scripts/claude-dashboard.bat
 
-# 微软打包
-MSIX/
+# 打包资源：构建脚本、清单与构建输入（图标源、语言资源）进版本库；构建产物与商店素材不进
+打包资源/dist/
+打包资源/MSIX/*
+!打包资源/MSIX/*.ps1
+!打包资源/MSIX/*.bat
+!打包资源/MSIX/*.xml
+!打包资源/MSIX/Resources/
+/MSIX/
 
 hancast-backend/mpv_diag.txt
 
@@ -120,3 +126,6 @@ hancast-backend/mpv_diag.txt
 
 # 本地临时工作区（探针脚本、验收截图与产物；不入库）
 .tmp-win/
+
+# 素材
+推广素材/

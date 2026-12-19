@@ -18,17 +18,21 @@ from hancast_sidecar.protocol import dlna as dlna_mod
 from hancast_sidecar.screencast.manager import ScreenCastManager
 
 
-def _device(device_id="tv1"):
+def _device(device_id="tv1", control_url=None):
     return Device(id=device_id, name="客厅电视", device_type="tv",
                   ip="192.168.1.13", port=16514, status="online",
-                  location="http://192.168.1.13:16514/description.xml")
+                  location="http://192.168.1.13:16514/description.xml",
+                  control_url=control_url)
+
+
+CAST_CONTROL_URL = "http://192.168.1.13:16514/AVTransport/Control"
 
 
 @pytest.fixture(autouse=True)
 def no_description_fetch(monkeypatch):
     """set_device 会去抓设备描述解析控制地址——这里只测停止语义，不碰网络"""
     monkeypatch.setattr(dlna_mod.DLNAProtocol, "_resolve_control_url",
-                        lambda self: None)
+                        lambda self: setattr(self, "_control_url", self._device.control_url))
 
 
 def test_stop_reports_not_delivered_without_control_url(monkeypatch):
@@ -58,7 +62,7 @@ def test_stop_reports_delivered_when_action_acked(monkeypatch):
 
 
 def test_session_stop_keeps_reason_and_releases_local_state():
-    session = DeviceCastSession(_device(), MagicMock())
+    session = DeviceCastSession(_device(control_url=CAST_CONTROL_URL), MagicMock())
     session.protocol = MagicMock()
     session.protocol.stop.return_value = False
     session.cast_state.status = "playing"
@@ -70,7 +74,7 @@ def test_session_stop_keeps_reason_and_releases_local_state():
 
 
 def test_session_stop_swallows_exception_but_reports_failure():
-    session = DeviceCastSession(_device(), MagicMock())
+    session = DeviceCastSession(_device(control_url=CAST_CONTROL_URL), MagicMock())
     session.protocol = MagicMock()
     session.protocol.stop.side_effect = dlna_mod.RendererUnresponsive(
         "客厅电视 的 DLNA 控制服务返回 HTTP 500")
@@ -182,9 +186,10 @@ def _cast_handler():
     handler.device_sessions = {}
     handler.media_server = MagicMock()
     handler.ssdp = MagicMock()
-    handler.ssdp.get_device.return_value = _device()
+    handler.ssdp.get_device.return_value = _device(control_url=CAST_CONTROL_URL)
     handler.cast_state = MagicMock(device_id=None, status="idle")
     handler.screencast = MagicMock()
+    handler.renderer = MagicMock()
     return handler
 
 
@@ -235,7 +240,7 @@ def test_retired_poll_cannot_release_the_replacement_session(monkeypatch):
         old._poll_generation = generation
         old._poll_running = True
     # 新会话已登记（旧线程的网络请求这时才失败返回）
-    replacement = DeviceCastSession(_device(), MagicMock())
+    replacement = DeviceCastSession(_device(control_url=CAST_CONTROL_URL), MagicMock())
     handler.device_sessions["tv1"] = replacement
 
     handler._on_session_event(old, "device_unreachable", generation)

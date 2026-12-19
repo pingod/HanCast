@@ -241,8 +241,11 @@ uv run python -m hancast_sidecar.main
 
 ### 生产构建
 
-```bash
-npm run tauri build
+Windows 发布包由 `打包资源/windows-build.ps1` 一次产出：Nuitka 编译 Sidecar → Tauri 编译 exe → 汇总绿色包 → Inno Setup 安装包 → 可选 MSIX。
+
+```powershell
+cd 打包资源
+.\windows-build.ps1
 ```
 
 构建产物位于 `src-tauri/target/release/bundle/`：Windows 为 NSIS 安装包（`.exe`），
@@ -251,6 +254,14 @@ macOS 为 `.app` 与 `dmg/HanCast_<版本>_aarch64.dmg`（dmg 由 CI 单独打�
 `hancast-<版本>-1-x86_64.pkg.tar.zst`（Tauri 的 Linux bundler 没有 Arch 后端，由
 `scripts/build-arch-pkg.cjs` 在 bundle 之后把 deb 转出来）。
 Sidecar 由 `npm run build:sidecar`（Nuitka）先行产出，再由 `scripts/sync-sidecar.cjs` 并入壳层资源。
+
+Windows 绿色包与安装包输出到 `打包资源\dist\`：绿色包在 `win-x64\HanCast\`，安装包与 MSIX 在 `packages\`。参数与依赖见 [打包资源/PACKAGING.md](打包资源/PACKAGING.md)。
+
+只需要一个可执行文件（不打安装包）时：
+
+```bash
+cargo tauri build --no-bundle
+```
 
 > ⚠️ 直接运行打包出来的 `HanCast` 主程序若缺少 Sidecar 会闪退——它依赖随包的 Python Sidecar。
 > 开发测试请用 `npm run tauri dev`（前端 + Rust + Python 一键起）。

@@ -1,3 +1,5 @@
+export type UpdateChannel = 'github' | 'store' | 'off'
+
 /**
  * 应用内自更新的类型（Sidecar `update/manager.py` 与壳层 `update_*` 命令的对外契约）
  *
@@ -25,6 +27,7 @@ export interface UpdateAsset {
 
 /** `check_update` 的返回 */
 export interface UpdateInfo {
+  channel?: UpdateChannel
   has_update: boolean
   current: string
   latest: string
@@ -43,6 +46,9 @@ export interface UpdateInfo {
   selected?: UpdateAsset | null
   /** 非空 = 这版没有本平台产物（值 = 平台名），界面要直说而不是「下载失败」 */
   no_asset_for_platform?: string
+  mandatory?: boolean
+  is_fallback?: boolean
+  hresult?: string | null
 }
 
 /** 下载任务表（`update_download_status`） */

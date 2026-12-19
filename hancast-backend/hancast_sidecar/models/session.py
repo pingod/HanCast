@@ -3,12 +3,19 @@
 """
 import threading
 import logging
+import re
 from typing import Optional, Callable, Any
 from .cast import CastState
 from ..protocol.dlna import DLNAProtocol, build_didl_item
 from .device import Device
 
 logger = logging.getLogger("hancast.session")
+_DURATION = re.compile(r"([0-9]+):([0-5][0-9]):([0-5][0-9])(?:\.([0-9]+))?")
+
+
+def _has_duration(value):
+    match = _DURATION.fullmatch(value) if isinstance(value, str) else None
+    return bool(match and any(part and part.strip("0") for part in match.groups()))
 
 
 class DeviceCastSession:
@@ -29,6 +36,9 @@ class DeviceCastSession:
         self.device_id = device.id
         self.protocol = DLNAProtocol()
         self.protocol.set_device(device)
+        if not self.protocol.has_control_url():
+            # 没有控制地址时所有指令都会被跳过，与其假装投屏成功不如直接报错
+            raise RuntimeError(f"Device has no DLNA control URL: {device.ip}:{device.port}")
         self.cast_state = CastState(device_id=self.device_id)
         self.media_server = media_server
         # 同一个电视可能被「媒体投屏」和「屏幕投屏」两条通道争用；归属写在
@@ -46,6 +56,10 @@ class DeviceCastSession:
         ] = None
         # 最近一次 stop() 未送达的原因（None = 已送达或尚未停止）
         self.stop_error: Optional[str] = None
+        self._media_lock = threading.Lock()
+        self._media_generation = 0
+        self._media_uri = None
+        self._using_duration_hint = False
 
         logger.info(f"DeviceCastSession created for: {device.display_name} ({device.ip})")
 
@@ -59,12 +73,12 @@ class DeviceCastSession:
         self.protocol.refresh_device(device)
 
     def play(self, media_uri: str, mime_type: str = "",
-             metadata: str = "") -> None:
+             duration_hint: Optional[str] = None, metadata: str = "") -> None:
         """播放媒体；调用方在 handler registry 锁下串行化播放替换。"""
         # Rust 那边 `mime_type` 是 Option<String>，前端不传时 JSON 里是 **null**，
         # 不是缺省空串。早先这里假定 str，`mime_type.startswith` 在协议已经
         # 发出 SetAVTransportURI+Play 之后才抛 AttributeError：电视已经在放，
-        # 命令却回 success:false，界面报错、失败台账还多记一笔。
+        # 命令却回 success:false，界面报错，失败台账还多记一笔。
         mime_type = str(mime_type or "").strip()
         # 必须先失效旧轮询，包括视频切图片，以及 serve_file/play 失败的路径。
         self.stop_poll()
@@ -72,6 +86,9 @@ class DeviceCastSession:
         if not media_uri.startswith("http"):
             media_uri = self.media_server.serve_file(media_uri)
 
+        with self._media_lock:
+            self._media_generation += 1
+            self._media_uri = None
         # `mime_type` 传进来就断了是 2026-10-28 查出的口子：`_start_cast` 收了前端
         # 的 mimeType，这里却只把 metadata 透给协议层，而媒体投屏这条路径没人构造
         # metadata ⇒ 电视收到的 CurrentURIMetaData 恒为空串，只能靠自己猜类型。
@@ -82,12 +99,12 @@ class DeviceCastSession:
                 media_uri, mime_type, getattr(media, "title", "") or "HanCast")
 
         self.protocol.play(media_uri, metadata)
-        position = self.protocol.get_state_position() or "00:00:00"
-        duration = self.protocol.get_state_duration() or "00:00:00"
-        with self._poll_lock:
+        with self._media_lock:
+            self._media_uri = media_uri
             self.cast_state.status = "playing"
-            self.cast_state.position = position
-            self.cast_state.duration = duration
+            self.cast_state.position = self.protocol.get_state_position() or "00:00:00"
+            self._using_duration_hint = _has_duration(duration_hint)
+            self.cast_state.duration = duration_hint if self._using_duration_hint else "00:00:00"
 
         # 图片类媒体不需要轮询进度
         if mime_type.startswith("image/"):
@@ -103,6 +120,9 @@ class DeviceCastSession:
         照常丢弃该会话，否则残留会话会让用户「怎么点都停不掉投屏」。
         失败原因记在 `stop_error`，供前端把「界面停了但电视还在播」讲清楚。
         """
+        with self._media_lock:
+            self._media_generation += 1
+            self._media_uri = None
         self.stop_poll()
         self.stop_error = None
         ok = True
@@ -225,6 +245,23 @@ class DeviceCastSession:
                 # 上层回调异常不是设备失联，不计入网络连续失败次数。
                 logger.exception("Poll callback failed: %s", event_type)
 
+    def _update_progress(self, generation, pos_info):
+        duration = pos_info.get('TrackDuration')
+        position = pos_info.get('RelTime')
+        remote_uri = pos_info.get('TrackURI')
+        with self._media_lock:
+            if generation != self._media_generation or self._media_uri is None:
+                return
+            if _has_duration(duration):
+                self.cast_state.duration = duration
+                self._using_duration_hint = False
+            elif (self._using_duration_hint and remote_uri
+                  and remote_uri != "NOT_IMPLEMENTED" and remote_uri != self._media_uri):
+                self.cast_state.duration = "00:00:00"
+                self._using_duration_hint = False
+            if position and position != '00:00:00':
+                self.cast_state.position = position
+
     def _poll_loop(self, generation: threading.Event) -> None:
         """轮询远程设备；网络返回后校验代次与写状态必须在同一临界区。"""
         transport_check_counter = 0
@@ -239,11 +276,12 @@ class DeviceCastSession:
 
         while self.is_current_poll(generation):
             try:
+                with self._media_lock:
+                    media_generation = self._media_generation
                 pos_info = self.protocol.get_position_info()
-                duration = pos_info.get('TrackDuration', '00:00:00')
-                position = pos_info.get('RelTime', '00:00:00')
                 if not self.is_current_poll(generation):
                     return
+                self._update_progress(media_generation, pos_info)
 
                 # 传输状态只每 3 秒查一次（变化不频繁，减少网络开销）。
                 transport_check_counter += 1
@@ -291,11 +329,6 @@ class DeviceCastSession:
                             last_status = self.cast_state.status
                             events.append("status_changed")
 
-                        # 避免设备的空值覆盖已有进度。
-                        if duration and duration != '00:00:00':
-                            self.cast_state.duration = duration
-                        if position and position != '00:00:00':
-                            self.cast_state.position = position
                         consecutive_failures = 0
                         events.append("progress_update")
                 if terminal:

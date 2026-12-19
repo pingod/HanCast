@@ -10,9 +10,10 @@ import { useUpdateStore } from '@/stores/update'
 import { useLogsStore } from '@/stores/logs'
 import GuardDeviceList from '@/components/GuardDeviceList.vue'
 import CustomSelect from '@/components/CustomSelect.vue'
+import Modal from '@/components/Modal.vue'
 import PluginSettings from '@/components/PluginSettings.vue'
 import { exportLogs, getParams, listNetworkInterfaces, saveParams as apiSaveParams } from '@/api/commands'
-import type { NetworkInterface, ParamSpec } from '@/types/settings'
+import type { NetworkInterface, ParamSpec, Protocol } from '@/types/settings'
 
 const router = useRouter()
 const { t, locale } = useI18n()
@@ -36,6 +37,10 @@ const interfaceOptions = computed(() => [
   })),
 ])
 
+// 投屏协议：选中后先弹确认，确认才写入配置并触发热重载
+const protocol = ref<Protocol>('dlna')
+const pendingProtocol = ref<Protocol | null>(null)
+
 onMounted(async () => {
   await settingsStore.fetchSettings()
   friendlyName.value = settingsStore.settings.friendly_name
@@ -47,7 +52,34 @@ onMounted(async () => {
   } catch {
     // 接口枚举失败时仅保留"自动"选项
   }
+  protocol.value = settingsStore.settings.protocol ?? 'dlna'
 })
+
+function protocolLabel(value: Protocol): string {
+  return value === 'dlna' ? t('settings.protocolDlna') : t('settings.protocolNva')
+}
+
+function onProtocolSelect(value: string | number) {
+  const next = value as Protocol
+  if (next === protocol.value) return
+  pendingProtocol.value = next
+}
+
+async function confirmProtocol() {
+  const next = pendingProtocol.value
+  pendingProtocol.value = null
+  if (!next) return
+  const prev = protocol.value
+  protocol.value = next
+  // 后端写入失败（或拒绝）时回滚，避免界面显示的协议与实际身份不一致
+  if (!(await settingsStore.saveSettings({ protocol: next }))) {
+    protocol.value = prev
+  }
+}
+
+function cancelProtocol() {
+  pendingProtocol.value = null
+}
 
 function goBack() {
   router.push('/')
@@ -336,6 +368,18 @@ async function onCheckUpdate() {
       <!-- Cast -->
       <section class="settings__section">
         <h3 class="settings__section-title">{{ t('settings.cast') }}</h3>
+
+        <div class="settings__item">
+          <span class="settings__label">{{ t('settings.protocol') }}</span>
+          <CustomSelect
+            :model-value="protocol"
+            @update:model-value="onProtocolSelect"
+            :options="[
+              { label: t('settings.protocolDlna'), value: 'dlna' },
+              { label: t('settings.protocolNva'), value: 'nva' },
+            ]"
+          />
+        </div>
 
         <div class="settings__item settings__item--field">
           <label class="settings__label" for="settings-friendly-name">{{ t('settings.dlnaName') }}</label>
@@ -631,6 +675,22 @@ async function onCheckUpdate() {
       </section>
     </div>
   </div>
+
+  <!-- 协议切换确认 -->
+  <Modal
+    size="small"
+    :visible="pendingProtocol !== null"
+    :title="t('settings.protocolConfirmTitle')"
+    @close="cancelProtocol"
+  >
+    <p class="settings__protocol-confirm">
+      {{ t('settings.protocolConfirm', { name: pendingProtocol ? protocolLabel(pendingProtocol) : '' }) }}
+    </p>
+    <template #actions>
+      <button class="btn-cancel" @click="cancelProtocol">{{ t('common.cancel') }}</button>
+      <button class="btn-confirm" @click="confirmProtocol">{{ t('common.confirm') }}</button>
+    </template>
+  </Modal>
 </template>
 
 <style scoped>
@@ -813,6 +873,10 @@ async function onCheckUpdate() {
 
 .settings__section > .settings__hint {
   padding: 0 var(--sp-md) var(--sp-md);
+}
+
+.settings__protocol-confirm {
+  white-space: pre-line;
 }
 
 .settings__link {

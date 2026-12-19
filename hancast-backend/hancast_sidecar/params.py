@@ -136,7 +136,7 @@ PARAM_SPECS: List[Dict] = [
      "help_zh": "拉取远端媒体/分片单次请求的超时；跨境源站靠调大它兜住",
      "help_en": "Per-request timeout when fetching remote media; raise for distant origins"},
     {"key": "media.max_soap_body_kb", "section": "media",
-     "type": "number", "default": 1024, "min": 64, "max": 8192, "unit": "KB",
+     "type": "number", "default": 256, "min": 64, "max": 8192, "unit": "KB",
      "label_zh": "SOAP 请求体上限", "label_en": "Max SOAP body size",
      "help_zh": "部分控制器会塞进很长的 DIDL 元数据，超限直接拒收",
      "help_en": "Some controllers send very long DIDL metadata; oversized bodies are refused"},

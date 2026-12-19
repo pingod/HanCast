@@ -221,6 +221,9 @@ def _session() -> DeviceCastSession:
     s.cast_state = type("CS", (), {"media": None, "status": "", "position": "",
                                    "duration": ""})()
     s._poll_lock = threading.Lock()
+    s._media_lock = threading.Lock()
+    s._media_generation = 0
+    s._using_duration_hint = False
     s.stop_poll = lambda: None
     s.start_poll = lambda: None
     return s

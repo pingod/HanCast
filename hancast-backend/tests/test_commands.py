@@ -45,6 +45,7 @@ class TestCommands(unittest.TestCase):
         result = self.handler.execute("get_cast_state", {})
         self.assertIn("sessions", result)
         self.assertIn("current", result)
+        self.assertIsInstance(result["sessions"], dict)
         current = result["current"]
         self.assertIn("status", current)
         self.assertIn("volume", current)
