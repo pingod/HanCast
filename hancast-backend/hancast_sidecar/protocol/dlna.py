@@ -296,7 +296,13 @@ class DLNAProtocol:
         self.set_state('AbsoluteCounterPosition', 2147483647)
         self.set_state('A_ARG_TYPE_Direction', 'Output')
         self.set_state('CurrentConnectionIDs', '0')
-        self.set_state('PlaybackStorageMedium', 'None')
+        # 控制点会拿 SCPD 的 allowedValueList 校验这些值，'None' 不在表里（应为 'NONE'）
+        self.set_state('PlaybackStorageMedium', 'NONE')
+        self.set_state('PossiblePlaybackStorageMedia', 'NETWORK')
+        self.set_state('CurrentMediaDuration', '00:00:00')
+        self.set_state('CurrentTrackDuration', '00:00:00')
+        self.set_state('RelativeTimePosition', '00:00:00')
+        self.set_state('AbsoluteTimePosition', '00:00:00')
         # 加载 SinkProtocolInfo — 告诉 DLNA 控制器支持哪些媒体格式
         # 缺失此初始化会导致 GetProtocolInfo 返回空列表，控制器可能拒绝设备
         self._load_sink_protocol_info()
@@ -683,7 +689,12 @@ class DLNAProtocol:
         ns = etree.QName(root.tag).namespace
         service = ns.split(":")[3] if ns else ""
         method = f"{service}_{action}"
-        logger.debug(f"SOAP: {method} params={param}")
+        # 投屏后 2 秒内控制点的探测动作（Get*）也要进 INFO：只打 DEBUG 时，
+        # 现场只能看到 SetURI 后紧跟着 Stop，无从知道中间问了什么
+        if time.time() - self._last_set_uri_time < 2.0:
+            logger.info(f"SOAP: {method} from {caller_ip} params={param}")
+        else:
+            logger.debug(f"SOAP: {method} params={param}")
         res = {}
         service_type = Service.get(service)
         if action not in service_type.actions:
@@ -813,6 +824,17 @@ class DLNAProtocol:
         # update other states
         if name in self.state_list and self.state_list[name].value != value:
             self.state_list[name].value = value
+        if name == 'TransportState':
+            # GetCurrentTransportActions 是控制点判断「现在能不能 Play」的依据；
+            # 恒为空会让部分控制点认为渲染器不可控，SetURI 后直接 Stop 退出
+            actions = {
+                'STOPPED': 'Play,Stop,Seek',
+                'PLAYING': 'Pause,Stop,Seek',
+                'PAUSED_PLAYBACK': 'Play,Pause,Stop,Seek',
+                'TRANSITIONING': 'Stop',
+                'NO_MEDIA_PRESENT': '',
+            }.get(value, '')
+            self.set_state('CurrentTransportActions', actions)
 
     def get_state(self, name: str):
         """Get DLNA state"""
@@ -868,7 +890,7 @@ class DLNAProtocol:
                     raise Exception("Cast rejected by user")
 
         uri = data['CurrentURI'].value
-        logger.info(f"SetAVTransportURI: {uri}")
+        logger.info(f"SetAVTransportURI: {uri} (caller {self._caller_ip})")
         self._last_set_uri_time = time.time()
         self.set_state_url(uri)
         title = "HanCast"
@@ -891,6 +913,13 @@ class DLNAProtocol:
         self.set_state('CurrentTrackURI', uri)
         self.set_state('RelativeTimePosition', '00:00:00')
         self.set_state('AbsoluteTimePosition', '00:00:00')
+        self.set_state('CurrentTrackDuration', '00:00:00')
+        self.set_state('CurrentMediaDuration', '00:00:00')
+        # 控制点可能在 SetURI 后立刻 GetMediaInfo/GetPositionInfo 核对媒体是否装上，
+        # NrTracks=0、Track=0、PlayMedium='None' 会被当成「没媒体」而放弃投屏
+        self.set_state('NumberOfTracks', 1)
+        self.set_state('CurrentTrack', 1)
+        self.set_state('PlaybackStorageMedium', 'NETWORK')
         # 标准 DLNA 流程: SetAVTransportURI → PAUSED_PLAYBACK → Play → PLAYING
         # 抖音/乐播SDK 依赖状态从 PAUSED_PLAYBACK 转换到 PLAYING 的事件通知
         # 来确认投屏成功，直接设为 PLAYING 会导致控制层状态机无法推进
