@@ -66,9 +66,45 @@ def test_transport_actions_follow_state(proto):
     _call(proto, "Play", "<Speed>1</Speed>")
     assert "<Actions>Pause,Stop,Seek</Actions>" in _call(
         proto, "GetCurrentTransportActions")
+    proto._last_set_uri_time -= 1  # 超过 Stop 竞态保护窗口
     _call(proto, "Stop")
     assert "<Actions>Play,Stop,Seek</Actions>" in _call(
         proto, "GetCurrentTransportActions")
+
+
+def test_stop_right_after_set_uri_is_ignored(proto):
+    """2026-12-20 现场：手机 SetAVTransportURI 后 6–16ms 就发 Stop，导致立刻停播重试"""
+    class FakeRenderer:
+        stops = 0
+
+        def set_media_title(self, title):
+            pass
+
+        def set_media_http_headers(self, headers):
+            pass
+
+        def set_media_url(self, url, recast_source=True):
+            pass
+
+        def set_media_resume(self):
+            pass
+
+        def set_media_stop(self):
+            FakeRenderer.stops += 1
+
+    proto._renderer = FakeRenderer()
+    _call(proto, "SetAVTransportURI",
+          f"<CurrentURI>{URI}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
+    _call(proto, "Stop")
+    assert FakeRenderer.stops == 0
+    assert "<PlayMedium>NETWORK</PlayMedium>" in _call(proto, "GetMediaInfo")
+    # 另一个控制点的 Stop 不受影响
+    proto.call(
+        f'<s:Envelope xmlns:s="{SOAP_NS}"><s:Body>'
+        f'<u:Stop xmlns:u="{AV_NS}"><InstanceID>0</InstanceID></u:Stop>'
+        f'</s:Body></s:Envelope>'.encode(),
+        caller_ip="192.168.1.99")
+    assert FakeRenderer.stops == 1
 
 
 def test_initial_states_use_allowed_values(proto):

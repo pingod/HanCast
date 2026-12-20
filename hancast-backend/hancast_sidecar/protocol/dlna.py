@@ -256,9 +256,11 @@ class DLNAProtocol:
         self._device_guard = None
         self._caller_ip: Optional[str] = None
 
-        # Seek 防抖：记录 SetAVTransportURI 的时间戳，
-        # 用于忽略投屏控制器在播放初期发送的冗余 Seek(0) 命令
+        # 记录 SetAVTransportURI 的时间戳与来源，用于：
+        # 1. 忽略投屏控制器在播放初期发送的冗余 Seek(0)
+        # 2. 忽略 SetAVTransportURI 后紧跟着到达的 Stop（控制点清理旧会话的竞态）
         self._last_set_uri_time: float = 0
+        self._last_set_uri_caller: Optional[str] = None
 
         self.init_services()  # create services handle function from xml file
         self.init_state()  # set default value
@@ -918,6 +920,7 @@ class DLNAProtocol:
         uri = data['CurrentURI'].value
         logger.info(f"SetAVTransportURI: {uri} (caller {self._caller_ip})")
         self._last_set_uri_time = time.time()
+        self._last_set_uri_caller = self._caller_ip
         self.set_state_url(uri)
         title = "HanCast"
         # 不少控制器（含本项目的 Windows 端）会发空 DIDL，标签值甚至为 None；
@@ -998,6 +1001,14 @@ class DLNAProtocol:
         return {}
 
     def AVTransport_Stop(self, data):
+        # 部分控制点（抖音/字节系 SDK 的 Stop-before-Set，以及把 Stop 与 Set 并发
+        # 下发的视频 App）会让 Stop 在 Set 之后几毫秒才到；此时媒体刚 loadfile，
+        # 直接停掉会让对端以为投屏失败并无限重试。忽略同一控制点紧随 Set 的 Stop。
+        elapsed = time.time() - self._last_set_uri_time
+        if elapsed < 0.5 and self._caller_ip == self._last_set_uri_caller:
+            logger.info(f"Ignore Stop {elapsed * 1000:.0f}ms after "
+                        f"SetAVTransportURI from {self._caller_ip}")
+            return {}
         logger.info("Stop")
         if self._renderer:
             self._renderer.set_media_stop()
