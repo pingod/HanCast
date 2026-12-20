@@ -152,7 +152,8 @@ jobs:
           WS="$(pwd)"
           rm -rf /tmp/mpv_extract
           mkdir -p /tmp/mpv_extract "$WS/src-tauri/mpv"
-          unzip -q mpv.zip -d /tmp/mpv_extract
+          # Windows Git Bash 没有 unzip，用项目 uv 里的 Python 解压
+          uv run --project hancast-backend python -m zipfile -e mpv.zip /tmp/mpv_extract
           # macOS 资产里的 zip 解出来是 mpv.tar.gz，里面才是 mpv.app，需要再解一层
           for tgz in /tmp/mpv_extract/*.tar.gz /tmp/mpv_extract/*.tar.xz; do
             if [ -f "$tgz" ]; then
