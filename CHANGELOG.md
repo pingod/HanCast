@@ -1,6 +1,6 @@
 # Changelog
 
-> 最后校对：2026-11-15，对应版本 v2.4.15（`package.json:4`）。
+> 最后校对：2026-12-20，对应版本 v2.4.16（`package.json:4`）。
 
 本文件记录 HanCast 的版本历史。口径说明：
 
@@ -10,6 +10,25 @@
 - 新加版本时**同一次提交**里补这里，并按 [docs/README.md](docs/README.md) §4 的约定同步对应文档。
 
 ---
+
+## v2.4.16 — 2026-12-20（吸收上游 v2.1.8 + DLNA 入站修复 + Windows CI 解压修复）
+
+### 用户可感知变化
+
+- **DLNA 入站渲染端状态应答补全**（`a69f57d`）：SetAVTransportURI 后补齐
+  `CurrentTransportActions`、`PlayMedium=NETWORK`、`NumberOfTracks/CurrentTrack` 与
+  时长/进度字段；投屏后 2 秒内的控制点探测动作（Get*）进 INFO 日志，便于现场定位。
+- **DLNA Stop 竞态防抖**（`d4bba8c`）：忽略同一控制点 `SetAVTransportURI` 后 0.5 秒内
+  紧随到达的 `Stop`（部分手机控制点会先发 Stop 清理旧会话，调度竞态导致 Stop 落在 Set
+  之后，刚 loadfile 就被停掉并无限重试）；超过窗口或其它控制点的 Stop 仍正常生效。
+- **吸收上游 `lanzeweie/HanCast` v2.1.8**（`588709e`）：合入 B 站「哔哩必连」（NVA）接收、
+  MPV 全屏/换内容处理等上游更新，并保留本仓既有功能。
+- **修复 Windows CI 构建**（`79873e7`）：Windows Git Bash 无 `unzip`，改用项目 uv 里的
+  Python `zipfile` 解压 mpv 包。
+
+### 发布记录
+
+待 CI 构建完成后补记。
 
 ## v2.4.15 — 2026-11-15（= v2.4.14 全部缺陷修复 + 启动不再依赖反向 DNS）
 

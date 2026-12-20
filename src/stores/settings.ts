@@ -14,7 +14,7 @@ export const useSettingsStore = defineStore('settings', () => {
     usn: '',
     friendly_name: 'HanCast',
     protocol: 'dlna',
-    version: '2.4.15',
+    version: '2.4.16',
     media_port: 8080,
     default_device: null,
     network_interface: '',
