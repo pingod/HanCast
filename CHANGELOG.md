@@ -28,7 +28,18 @@
 
 ### 发布记录
 
-待 CI 构建完成后补记。
+- **tag `v2.4.16` → 提交 `b74fa7a`**；CI run **`50603997207`**：`Resolve version` ✓、
+  `macos-arm64` ✓、`windows-x64` ✓、`linux-x64` ✓、`Publish GitHub Release` ✓。
+  Release 已 publish（`2026-12-20T09:14:21Z`，`draft: false`），**10 项资产**：
+  6 个安装包 + 4 个规则包 zip。
+- **产物 sha256**（GitHub Release 声明值）：
+  - `HanCast_2.4.16_aarch64.dmg` 85,967,638 B / `393689c8f18fe8fcaf75cc20ecf09ce37035d693490ce7564607631eb0799fc6`
+  - `HanCast_2.4.16_x64-setup.exe` 69,149,733 B / `2ab2398cfda42447987d96a7993fea9a4c7dff85a5fc94ad7ac69f2624dd7a7d`
+  - `HanCast_2.4.16_amd64.deb` 55,355,004 B / `a233816c8350d1d3504ac7293dada4c65ec859dc6babbca233ca2b70f91a2b55`
+  - `HanCast-2.4.16-1.x86_64.rpm` 55,363,348 B / `d80c50990872c2dc8c93620eca5de8d1286744d7756c2e7909c5db502e978e52`
+  - `HanCast_2.4.16_amd64.AppImage` 203,377,144 B / `b996dc4d897695aae8d39694fcda905c760839944db11a3a961fe28c2c7318cd`
+  - `hancast-2.4.16-1-x86_64.pkg.tar.zst` 52,120,427 B / `93876fea45d8aae867a6a3930ac5d56fd631a27d5bec7e56ac67847b33bef87b`
+- **未做**：Windows / macOS 真机装包与三平台真机功能回归；本轮 CI 全平台构建与发布成功。
 
 ## v2.4.15 — 2026-11-15（= v2.4.14 全部缺陷修复 + 启动不再依赖反向 DNS）
 
